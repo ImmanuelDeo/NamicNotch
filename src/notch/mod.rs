@@ -32,6 +32,12 @@ pub use states::{NotchController, NotchState, OverlayKind};
 pub const NOTCH_WINDOW_WIDTH: i32 = 540;
 pub const NOTCH_WINDOW_HEIGHT: i32 = 220;
 const TIMER_ID_ANIMATION: usize = 1;
+/// Repaint cadence while something genuinely moves.
+const TICK_ACTIVE_MS: u32 = 33;
+/// Cadence once the notch has settled (clock only).
+const TICK_IDLE_MS: u32 = 200;
+/// Re-asserting topmost per frame cost more CPU than the drawing itself.
+const TOPMOST_REFRESH_MS: u64 = 2000;
 
 #[derive(Debug, Clone)]
 pub enum NotchEvent {
@@ -83,6 +89,10 @@ pub struct NotchApp {
     /// Self-post channel: lets the wndproc queue events processed on tick.
     pub self_tx: mpsc::Sender<NotchEvent>,
     pub self_rx: mpsc::Receiver<NotchEvent>,
+    /// Repaint interval currently armed on the animation timer.
+    pub tick_ms: u32,
+    /// Last time the topmost z-order was re-asserted.
+    pub last_topmost: Instant,
 }
 
 impl NotchApp {
@@ -159,6 +169,8 @@ impl NotchApp {
             fs_hidden: false,
             self_tx,
             self_rx,
+            tick_ms: TICK_ACTIVE_MS,
+            last_topmost: Instant::now(),
         })
     }
 
@@ -387,6 +399,7 @@ impl NotchApp {
             // Skip cursor math, click-through toggling and rendering while hidden;
             // controller.update still runs so the 2 Hz fullscreen poll keeps ticking.
             self.controller.update(dt, false, None);
+            self.set_timer_cadence(TICK_IDLE_MS);
             return Ok(());
         }
 
@@ -461,23 +474,51 @@ impl NotchApp {
 
         self.controller.update(dt, cursor_in_pill, cursor_offset);
 
-        // Re-assert topmost: other topmost bars (menu-bar replacements, docks)
-        // can insert themselves above us and swallow every click on the notch.
-        // HWND_TOPMOST + SWP_NOACTIVATE is a cheap no-op when already on top.
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
-            let _ = InvalidateRect(self.hwnd, None, false);
+        let animating = self.controller.needs_frames();
+        let cadence = self.controller.frame_ms();
+
+        // Re-assert topmost only when interaction just started or every 2 s;
+        // per-frame SetWindowPos was pure overhead.
+        let now = Instant::now();
+        if animating
+            || now.duration_since(self.last_topmost).as_millis() >= TOPMOST_REFRESH_MS as u128
+        {
+            self.last_topmost = now;
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+
+        self.set_timer_cadence(cadence);
+        if animating {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
         }
 
         Ok(())
+    }
+
+    /// Arm the repaint timer for the requested cadence; the Win32 handle is
+    /// touched only when the interval actually changes.
+    fn set_timer_cadence(&mut self, ms: u32) {
+        let ms = ms.clamp(TICK_ACTIVE_MS, TICK_IDLE_MS);
+        if ms == self.tick_ms {
+            return;
+        }
+        self.tick_ms = ms;
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_ID_ANIMATION, ms, None);
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
     }
 
     pub fn on_lbutton_down(&mut self, phys_x: f32, phys_y: f32) {
@@ -661,7 +702,7 @@ pub fn run_ui(
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = UpdateWindow(hwnd);
         let nid = create_tray_icon(hwnd)?;
-        let _ = SetTimer(hwnd, TIMER_ID_ANIMATION, 8, None);
+        let _ = SetTimer(hwnd, TIMER_ID_ANIMATION, TICK_ACTIVE_MS, None);
         let _ = InvalidateRect(hwnd, None, false);
 
         let mut msg = MSG::default();

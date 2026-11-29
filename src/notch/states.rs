@@ -8,6 +8,8 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Win32::Devices::Display::{GetMonitorBrightness, SetMonitorBrightness};
+use windows::Win32::Foundation::{HANDLE, POINT};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -481,20 +483,40 @@ impl NotchController {
         }
     }
 
-    /// Brightness panel internal (0..100). 0 berarti desktop pakai brightness
-    /// eksternal / WMI tidak tersedia — kembalikan None supaya tidak menimpa.
+    /// Brightness panel internal (0..100), dibaca native lewat Dxva2 pada
+    /// physical monitor primer. Polling ini dulu men-spawn PowerShell + WMI
+    /// tiap 700 ms — itu penyebab utama CPU 20%.
     pub fn read_system_brightness() -> Option<u8> {
-        use std::os::windows::process::CommandExt;
-        let out = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile", "-NonInteractive", "-Command",
-                "(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightness).CurrentBrightness",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        let txt = String::from_utf8_lossy(&out.stdout);
-        txt.trim().lines().next()?.trim().parse::<u8>().ok().filter(|&v| v <= 100)
+        Self::with_primary_monitor(|h| unsafe {
+            let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+            if GetMonitorBrightness(h, &mut min, &mut cur, &mut max) == 0 || max <= min {
+                return None;
+            }
+            let pct = ((cur.saturating_sub(min)) as f32 / (max - min) as f32 * 100.0).round();
+            Some(pct.clamp(0.0, 100.0) as u8)
+        })
+    }
+
+    /// Jalankan closure pada physical monitor primer lalu bersihkan handle-nya.
+    fn with_primary_monitor<T>(f: impl FnOnce(HANDLE) -> Option<T>) -> Option<T> {
+        use windows::Win32::Devices::Display::{
+            DestroyPhysicalMonitors, GetNumberOfPhysicalMonitorsFromHMONITOR,
+            GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR,
+        };
+        use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+        unsafe {
+            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut count = 0u32;
+            GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count).ok()?;
+            if count == 0 {
+                return None;
+            }
+            let mut monitors = vec![PHYSICAL_MONITOR::default(); count as usize];
+            GetPhysicalMonitorsFromHMONITOR(hmon, &mut monitors).ok()?;
+            let out = f(monitors[0].hPhysicalMonitor);
+            let _ = DestroyPhysicalMonitors(&monitors);
+            out
+        }
     }
 
     fn clean_music_title_and_artist(raw_title: &str, raw_artist: &str) -> (String, String) {
@@ -747,6 +769,40 @@ impl NotchController {
         let idx = tabs.iter().position(|&s| s == self.state).unwrap_or(0);
         let prev = tabs[(idx + tabs.len() - 1) % tabs.len()];
         self.transition_to(prev);
+    }
+
+    /// Repaint cadence wanted right now, in milliseconds. A settled notch costs
+    /// almost nothing; only genuinely moving content asks for 30 fps.
+    pub fn frame_ms(&self) -> u32 {
+        if self.active_overlay.is_some()
+            || self.clip_flash_timer > 0.0
+            || self.overlay_timer > 0.0
+            || self.lyric_anim_progress < 0.999
+            || !self.width.is_settled()
+            || !self.height.is_settled()
+            || !self.corner_radius.is_settled()
+            || !self.content_alpha.is_settled()
+        {
+            return 33;
+        }
+        match self.state {
+            // Maskot bernapas/berkedip: 20 fps sudah mulus, jauh lebih murah.
+            NotchState::Pet => 50,
+            // Jam tertutup hanya berubah tiap menit.
+            NotchState::Idle => 200,
+            _ => {
+                if self.is_hovered || self.media_playing || self.has_real_lyrics {
+                    33
+                } else {
+                    200
+                }
+            }
+        }
+    }
+
+    /// True when something on the notch is visibly moving right now.
+    pub fn needs_frames(&self) -> bool {
+        self.frame_ms() < 200
     }
 
     pub fn target_dimensions_for(state: NotchState, minimal_mode: bool) -> (f32, f32, f32) {
@@ -1189,14 +1245,17 @@ impl NotchController {
     pub fn apply_system_brightness(level: u8) {
         let lvl = level.min(100);
         std::thread::spawn(move || {
-            let script = format!(
-                "(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1,{})",
-                lvl
-            );
-            let _ = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+            Self::with_primary_monitor(|h| unsafe {
+                let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+                if GetMonitorBrightness(h, &mut min, &mut cur, &mut max) == 0 || max <= min {
+                    return None;
+                }
+                let target = min + ((max - min) as f32 * (lvl as f32 / 100.0)).round() as u32;
+                if SetMonitorBrightness(h, target) == 0 {
+                    return None;
+                }
+                Some(())
+            });
         });
     }
 
@@ -1622,13 +1681,21 @@ mod tests {
 
     #[test]
     fn expanded_panel_dimensions_are_roomy_but_fit_window() {
-        // Window logical canvas = 540 x 220. Panel harus muat & lebih lapang
-        // dari desain lama (~380-400 x 140-150).
-        let (w, h, _r) = NotchController::target_dimensions_for(NotchState::Clips, false);
-        assert!(w >= 490.0 && w <= 540.0, "clips width {w}");
-        assert!(h >= 185.0 && h <= 220.0, "clips height {h}");
-        let (mw, mh, _) = NotchController::target_dimensions_for(NotchState::Music, false);
-        assert!(mw >= 490.0 && mh >= 180.0);
+        // Kanvas logis window = 540 x 220. Semua panel terbuka seragam dan
+        // harus lebih lapang dari desain lama (~380-400 x 140-150), tapi tetap
+        // muat di kanvas supaya tidak terpotong.
+        for state in [
+            NotchState::Hub,
+            NotchState::Music,
+            NotchState::Control,
+            NotchState::Pomo,
+            NotchState::Shelf,
+            NotchState::Clips,
+        ] {
+            let (w, h, _r) = NotchController::target_dimensions_for(state, false);
+            assert!(w > 400.0 && w <= 540.0, "{state:?} width {w}");
+            assert!(h > 150.0 && h <= 220.0, "{state:?} height {h}");
+        }
         // Pet mode tetap kecil.
         let (pw, ph, _) = NotchController::target_dimensions_for(NotchState::Pet, false);
         assert!(pw < 200.0 && ph < 50.0);

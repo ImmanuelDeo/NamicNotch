@@ -1,6 +1,8 @@
 // src/notch/renderer.rs
 use anyhow::Result;
 use chrono::Local;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use windows::core::{Interface, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
@@ -76,6 +78,9 @@ pub struct NotchRenderer {
     pub fmt_body: IDWriteTextFormat,
     pub fmt_quote_italic: IDWriteTextFormat,
     pub fmt_caption: IDWriteTextFormat,
+    /// Brush solid di-cache per warna terkuantisasi (6 bit/kanal) supaya teks
+    /// tidak lagi mengalokasikan brush baru tiap frame.
+    brush_cache: RefCell<HashMap<u32, windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush>>,
     /// Mask rounded-rect untuk clip isi notch; dibuat ulang hanya saat ukuran berubah.
     pill_mask: Option<ID2D1Geometry>,
     pill_mask_rect: Option<D2D_RECT_F>,
@@ -222,6 +227,7 @@ impl NotchRenderer {
                 fmt_body,
                 fmt_quote_italic,
                 fmt_caption,
+                brush_cache: RefCell::new(HashMap::new()),
                 pill_mask: None,
                 pill_mask_rect: None,
             })
@@ -253,6 +259,32 @@ impl NotchRenderer {
     }
 
     /// Dipanggil langsung oleh `WM_PAINT` di `src/notch/mod.rs`
+    /// Quantised solid-brush cache. Alpha fades reuse the same entries instead
+    /// of allocating a brush per label per frame.
+    unsafe fn cached_brush(
+        &self,
+        color: &D2D1_COLOR_F,
+    ) -> Option<windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush> {
+        let q = |v: f32| ((v.clamp(0.0, 1.0) * 63.0).round() as u32) & 0x3F;
+        let key = (q(color.r) << 18) | (q(color.g) << 12) | (q(color.b) << 6) | q(color.a);
+        if let Some(b) = self.brush_cache.borrow().get(&key) {
+            return Some(b.clone());
+        }
+        let quantised = D2D1_COLOR_F {
+            r: q(color.r) as f32 / 63.0,
+            g: q(color.g) as f32 / 63.0,
+            b: q(color.b) as f32 / 63.0,
+            a: q(color.a) as f32 / 63.0,
+        };
+        let brush = self.rt.CreateSolidColorBrush(&quantised, None).ok()?;
+        let mut cache = self.brush_cache.borrow_mut();
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        cache.insert(key, brush.clone());
+        Some(brush)
+    }
+
     pub fn render_frame(&mut self, ctrl: &mut NotchController, pill_rect: D2D_RECT_F) {
         unsafe {
             self.rt.BeginDraw();
@@ -278,7 +310,7 @@ impl NotchRenderer {
     ) {
         let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        if let Ok(brush) = self.rt.CreateSolidColorBrush(&color, None) {
+        if let Some(brush) = self.cached_brush(&color) {
             self.rt
                 .DrawText(&wide, format, &rect, &brush, Default::default(), Default::default());
         }
@@ -293,7 +325,7 @@ impl NotchRenderer {
     ) {
         let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        if let Ok(brush) = self.rt.CreateSolidColorBrush(&color, None) {
+        if let Some(brush) = self.cached_brush(&color) {
             self.rt
                 .DrawText(&wide, format, &rect, &brush, Default::default(), Default::default());
         }
@@ -308,7 +340,7 @@ impl NotchRenderer {
     ) {
         let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        if let Ok(brush) = self.rt.CreateSolidColorBrush(&color, None) {
+        if let Some(brush) = self.cached_brush(&color) {
             self.rt
                 .DrawText(&wide, format, &rect, &brush, Default::default(), Default::default());
         }
