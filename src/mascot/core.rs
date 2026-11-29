@@ -6,7 +6,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Factory, ID2D1RenderTarget, ID2D1PathGeometry, ID2D1StrokeStyle,
+    ID2D1Factory, ID2D1GradientStopCollection, ID2D1RenderTarget, ID2D1PathGeometry,
+    ID2D1StrokeStyle,
     D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
@@ -95,6 +96,19 @@ pub unsafe fn create_round_stroke(factory: &ID2D1Factory) -> Option<ID2D1StrokeS
 }
 
 /// Iluminasi radial lembut tanpa ring kasar.
+thread_local! {
+    /// Stop collection itu device-independent, jadi aman dipakai lintas frame.
+    /// Membuatnya tiap glow (belasan kali per frame) adalah biaya terbesar
+    /// maskot idle.
+    static GLOW_STOPS: std::cell::RefCell<Vec<(u64, ID2D1GradientStopCollection)>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+fn glow_stops_key(r: f32, g: f32, b: f32, peak_alpha: f32) -> u64 {
+    let q = |v: f32| ((v.clamp(0.0, 1.0) * 63.0).round() as u64) & 0x3F;
+    (q(r) << 18) | (q(g) << 12) | (q(b) << 6) | q(peak_alpha)
+}
+
 pub unsafe fn draw_soft_radial_glow(
     rt: &ID2D1RenderTarget,
     center: D2D_POINT_2F,
@@ -142,9 +156,32 @@ pub unsafe fn draw_soft_radial_glow(
         },
     ];
 
-    if let Ok(stop_collection) =
-        rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-    {
+    let key = glow_stops_key(r, g, b, peak_alpha);
+    let cached = GLOW_STOPS.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, s)| s.clone())
+    });
+    let stop_collection = match cached {
+        Some(s) => Some(s),
+        None => rt
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .ok()
+            .map(|s| {
+                GLOW_STOPS.with(|cache| {
+                    let mut c = cache.borrow_mut();
+                    if c.len() >= 64 {
+                        c.clear();
+                    }
+                    c.push((key, s.clone()));
+                });
+                s
+            }),
+    };
+
+    if let Some(stop_collection) = stop_collection {
         let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
             center,
             gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },

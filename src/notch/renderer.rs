@@ -2,6 +2,10 @@
 use anyhow::Result;
 use chrono::Local;
 use std::cell::RefCell;
+
+thread_local! {
+    pub static PROF_DRAW_MS: RefCell<(f64, f64)> = RefCell::new((0.0, 0.0));
+}
 use std::collections::HashMap;
 use windows::core::{Interface, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -81,6 +85,9 @@ pub struct NotchRenderer {
     /// Brush solid di-cache per warna terkuantisasi (6 bit/kanal) supaya teks
     /// tidak lagi mengalokasikan brush baru tiap frame.
     brush_cache: RefCell<HashMap<u32, windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush>>,
+    grad_cache: RefCell<HashMap<u64, windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush>>,
+    /// Geometri bezel kaca hanya berubah saat ukuran/radius berubah.
+    glass_geom_cache: RefCell<Option<(u64, ID2D1Geometry)>>,
     /// Mask rounded-rect untuk clip isi notch; dibuat ulang hanya saat ukuran berubah.
     pill_mask: Option<ID2D1Geometry>,
     pill_mask_rect: Option<D2D_RECT_F>,
@@ -228,6 +235,8 @@ impl NotchRenderer {
                 fmt_quote_italic,
                 fmt_caption,
                 brush_cache: RefCell::new(HashMap::new()),
+                grad_cache: RefCell::new(HashMap::new()),
+                glass_geom_cache: RefCell::new(None),
                 pill_mask: None,
                 pill_mask_rect: None,
             })
@@ -285,8 +294,90 @@ impl NotchRenderer {
         Some(brush)
     }
 
+
+    /// Sama seperti `ID2D1HwndRenderTarget::CreateSolidColorBrush`, tapi dilayani
+    /// cache warna terkuantisasi supaya call site tidak perlu diubah.
+    unsafe fn cached_create(
+        &self,
+        color: &D2D1_COLOR_F,
+        _props: Option<&windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES>,
+    ) -> windows::core::Result<windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush> {
+        match self.cached_brush(color) {
+            Some(b) => Ok(b),
+            None => Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)),
+        }
+    }
+
+    /// Gradient linear dibuat ulang tiap frame oleh layer kaca; cache per
+    /// endpoint + stop terkuantisasi.
+    unsafe fn grad_cached(
+        &self,
+        p0: D2D_POINT_2F,
+        p1: D2D_POINT_2F,
+        stops: &[(f32, D2D1_COLOR_F)],
+    ) -> Option<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
+        let qc = |v: f32| ((v.clamp(0.0, 1.0) * 63.0).round() as u64) & 0x3F;
+        let qp = |v: f32| (v * 4.0).round() as i64 & 0xFFFF;
+        let mut key: u64 = ((qp(p0.x) as u64) << 48)
+            | ((qp(p0.y) as u64) << 32)
+            | ((qp(p1.x) as u64) << 16)
+            | (qp(p1.y) as u64);
+        for (pos, c) in stops {
+            key = key.rotate_left(7)
+                ^ ((((*pos * 63.0).round() as u64) & 0x3F) << 20)
+                ^ (qc(c.r) << 15)
+                ^ (qc(c.g) << 10)
+                ^ (qc(c.b) << 5)
+                ^ qc(c.a);
+        }
+        if let Some(b) = self.grad_cache.borrow().get(&key) {
+            return Some(b.clone());
+        }
+        let brush = self.grad(p0, p1, stops)?;
+        let mut cache = self.grad_cache.borrow_mut();
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(key, brush.clone());
+        Some(brush)
+    }
+
+
+    /// Geometri bezel kaca di-cache: dibangun ulang hanya saat rect/radius/lebar
+    /// flare berubah. Sebelumnya path + bezier dibangun 30x per detik.
+    unsafe fn glass_geometry(
+        &self,
+        pill: D2D_RECT_F,
+        radius: f32,
+        flare: f32,
+        expanded: bool,
+    ) -> Option<ID2D1Geometry> {
+        let q = |v: f32| ((v * 2.0).round() as i64) & 0x3FFF;
+        let key = ((q(pill.left) as u64) << 46)
+            | ((q(pill.top) as u64) << 32)
+            | ((q(pill.right) as u64) << 18)
+            | ((q(pill.bottom) as u64) << 4)
+            | ((radius.round() as u64) & 0xF)
+            ^ ((flare.round() as u64 & 0xFF) << 40)
+            ^ ((expanded as u64) << 56);
+        if let Some((k, g)) = self.glass_geom_cache.borrow().as_ref() {
+            if *k == key {
+                return Some(g.clone());
+            }
+        }
+        let geom_res = if expanded {
+            self.create_merged_notch_geometry(pill, radius, flare.max(44.0), 34.0)
+        } else {
+            self.create_top_bezel_notch_geometry(pill, radius, flare)
+        };
+        let geom = geom_res.ok()?.cast::<ID2D1Geometry>().ok()?;
+        *self.glass_geom_cache.borrow_mut() = Some((key, geom.clone()));
+        Some(geom)
+    }
+
     pub fn render_frame(&mut self, ctrl: &mut NotchController, pill_rect: D2D_RECT_F) {
         unsafe {
+            let __t0 = std::time::Instant::now();
             self.rt.BeginDraw();
             self.rt.Clear(Some(&D2D1_COLOR_F {
                 r: 0.0,
@@ -296,8 +387,15 @@ impl NotchRenderer {
             }));
 
             self.draw_frame(ctrl, pill_rect);
+            let __draw = __t0.elapsed().as_secs_f64() * 1000.0;
 
+            let __t1 = std::time::Instant::now();
             let _ = self.rt.EndDraw(None, None);
+            crate::notch::renderer::PROF_DRAW_MS.with(|c| {
+                let mut b = c.borrow_mut();
+                b.0 += __draw;
+                b.1 += __t1.elapsed().as_secs_f64() * 1000.0;
+            });
         }
     }
 
@@ -553,7 +651,7 @@ impl NotchRenderer {
         let pct_f = pct.min(100) as f32;
 
         // Track redup supaya sisa kapasitas terbaca sebagai bagian cincin.
-        if let Ok(track) = self.rt.CreateSolidColorBrush(
+        if let Ok(track) = self.cached_create(
             &D2D1_COLOR_F { r: 0.55, g: 0.62, b: 0.72, a: 0.20 * alpha },
             None,
         ) {
@@ -580,7 +678,7 @@ impl NotchRenderer {
         };
 
         if let Some(geo) = self.battery_arc(cx, cy, R, pct_f * 3.6) {
-            if let Ok(brush) = self.rt.CreateSolidColorBrush(
+            if let Ok(brush) = self.cached_create(
                 &D2D1_COLOR_F { r, g, b, a: alpha },
                 None,
             ) {
@@ -634,17 +732,12 @@ impl NotchRenderer {
             bottom: pill_rect.bottom,
         };
         let expanded = pill_rect.bottom - pill_rect.top > 60.0;
-        let bezel_geom = if expanded {
-            // 44 dip melebar sampai tepi jendela, bahu 34 dip.
-            self.create_merged_notch_geometry(shape_rect, radius, flare.max(44.0), 34.0)
-        } else {
-            self.create_top_bezel_notch_geometry(shape_rect, radius, flare)
-        };
-        if let Ok(bezel_geom) = bezel_geom {
-            if let Ok(base_brush) = self.rt.CreateSolidColorBrush(&pitch_black, None) {
+        let bezel_geom = self.glass_geometry(shape_rect, radius, flare, expanded);
+        if let Some(bezel_geom) = bezel_geom {
+            if let Ok(base_brush) = self.cached_create(&pitch_black, None) {
                 self.rt.FillGeometry(&bezel_geom, &base_brush, None);
             }
-        } else if let Ok(base_brush) = self.rt.CreateSolidColorBrush(&pitch_black, None) {
+        } else if let Ok(base_brush) = self.cached_create(&pitch_black, None) {
             self.rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: pill_rect,
@@ -683,8 +776,14 @@ impl NotchRenderer {
 
         // Permukaan kaca digambar sebelum mask konten, supaya area sambungan
         // (flare) ikut berwarna sama dan tidak terlihat seperti potongan hitam.
-        if ctrl.height.value >= 55.0 {
+        if ctrl.height.value >= 55.0 && std::env::var_os("NAMIC_SKIP_GLASS").is_none() {
             self.draw_glass_surface(ctrl, shape_rect, alpha, flare);
+        }
+        if std::env::var_os("NAMIC_SKIP_CONTENT").is_some() {
+            if masked {
+                self.rt.PopLayer();
+            }
+            return;
         }
 
         if !ctrl.is_hovered {
@@ -703,15 +802,21 @@ impl NotchRenderer {
             } else {
                 // ID2D1HwndRenderTarget deref ke ID2D1RenderTarget, jadi bisa
                 // dipakai langsung oleh modul maskot.
-                ctrl.devil_eyes.draw_idle_aura_background(
-                    &self.rt,
-                    &self.factory,
-                    pill_rect,
-                    alpha,
-                );
-                let cx = (pill_rect.left + pill_rect.right) * 0.5;
-                let cy = (pill_rect.top + pill_rect.bottom) * 0.5;
-                ctrl.devil_eyes.draw(&self.rt, &self.factory, cx, cy, alpha);
+                if std::env::var_os("NAMIC_SKIP_MASCOT").is_none() {
+                    if std::env::var_os("NAMIC_SKIP_AURA").is_none() {
+                        ctrl.devil_eyes.draw_idle_aura_background(
+                            &self.rt,
+                            &self.factory,
+                            pill_rect,
+                            alpha,
+                        );
+                    }
+                    if std::env::var_os("NAMIC_SKIP_CHAR").is_none() {
+                        let cx = (pill_rect.left + pill_rect.right) * 0.5;
+                        let cy = (pill_rect.top + pill_rect.bottom) * 0.5;
+                        ctrl.devil_eyes.draw(&self.rt, &self.factory, cx, cy, alpha);
+                    }
+                }
             }
         } else {
             // Tema Solid Liquid Glass + layout rapat 6 section.
@@ -727,7 +832,7 @@ impl NotchRenderer {
                 right: pill_rect.right - 30.0,
                 bottom: pill_rect.bottom - 8.0,
             };
-            if let Ok(bb) = self.rt.CreateSolidColorBrush(
+            if let Ok(bb) = self.cached_create(
                 &D2D1_COLOR_F { r: 0.05, g: 0.07, b: 0.11, a: 0.92 * fa },
                 None,
             ) {
@@ -783,7 +888,7 @@ impl NotchRenderer {
                 let bar_r = pill_rect.right - 52.0;
                 let cy = (pill_rect.top + pill_rect.bottom) * 0.5;
 
-                if let Ok(tb) = self.rt.CreateSolidColorBrush(
+                if let Ok(tb) = self.cached_create(
                     &D2D1_COLOR_F {
                         r: 0.20,
                         g: 0.22,
@@ -808,7 +913,7 @@ impl NotchRenderer {
                 }
 
                 let fill_w = (bar_r - bar_l) * (*val as f32 / 100.0);
-                if let Ok(fb) = self.rt.CreateSolidColorBrush(&bar_col, None) {
+                if let Ok(fb) = self.cached_create(&bar_col, None) {
                     self.rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
@@ -940,7 +1045,7 @@ impl NotchRenderer {
             y: mid_y,
         };
 
-        if let Ok(cb) = self.rt.CreateSolidColorBrush(
+        if let Ok(cb) = self.cached_create(
             &D2D1_COLOR_F {
                 r: 0.22,
                 g: 0.24,
@@ -1057,7 +1162,7 @@ impl NotchRenderer {
                     a: 0.7 * alpha,
                 }
             };
-            if let Ok(db) = self.rt.CreateSolidColorBrush(&col, None) {
+            if let Ok(db) = self.cached_create(&col, None) {
                 self.rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -1166,7 +1271,7 @@ impl NotchRenderer {
             white,
         );
 
-        if let Ok(div_b) = self.rt.CreateSolidColorBrush(
+        if let Ok(div_b) = self.cached_create(
             &D2D1_COLOR_F {
                 r: 0.18,
                 g: 0.24,
@@ -1252,7 +1357,7 @@ impl NotchRenderer {
             right: area.left + 86.0,
             bottom: area.top + 90.0,
         };
-        if let Ok(art_bg) = self.rt.CreateSolidColorBrush(
+        if let Ok(art_bg) = self.cached_create(
             &D2D1_COLOR_F { r: 0.13, g: 0.20, b: 0.32, a: alpha }, None,
         ) {
             self.rt.FillRoundedRectangle(
@@ -1261,7 +1366,7 @@ impl NotchRenderer {
             );
         }
         // Highlight lembut di pojok atas art (kesan depth, tetap flat-theme).
-        if let Ok(hl) = self.rt.CreateSolidColorBrush(
+        if let Ok(hl) = self.cached_create(
             &D2D1_COLOR_F { r: 0.22, g: 0.32, b: 0.48, a: 0.35 * alpha }, None,
         ) {
             self.rt.FillRoundedRectangle(
@@ -1291,7 +1396,7 @@ impl NotchRenderer {
             let amp = if ctrl.media_playing { (phase.sin().abs() * 0.75 + 0.25) } else { 0.18 };
             let bh = 6.0 + amp * 16.0;
             let bx = eq_left + b as f32 * 12.0;
-            if let Ok(eb) = self.rt.CreateSolidColorBrush(
+            if let Ok(eb) = self.cached_create(
                 &D2D1_COLOR_F { r: cyan.r, g: cyan.g, b: cyan.b, a: (0.55 + 0.4 * amp) * alpha },
                 None,
             ) {
@@ -1323,7 +1428,7 @@ impl NotchRenderer {
         let track_l = area.left + 10.0;
         let track_r = player_right - 10.0;
         let bar_y = area.bottom - 64.0;
-        if let Ok(tb) = self.rt.CreateSolidColorBrush(
+        if let Ok(tb) = self.cached_create(
             &D2D1_COLOR_F { r: 0.24, g: 0.27, b: 0.33, a: alpha }, None,
         ) {
             self.rt.FillRoundedRectangle(
@@ -1335,7 +1440,7 @@ impl NotchRenderer {
             );
         }
         let dot_x = track_l + (track_r - track_l) * ctrl.media_progress.clamp(0.0, 1.0);
-        if let Ok(fb) = self.rt.CreateSolidColorBrush(&cyan, None) {
+        if let Ok(fb) = self.cached_create(&cyan, None) {
             self.rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F { left: track_l, top: bar_y - 2.0, right: dot_x.max(track_l + 2.0), bottom: bar_y + 2.0 },
@@ -1347,7 +1452,7 @@ impl NotchRenderer {
         // Thumb: tumbuh saat hover/drag.
         let thumb = if ctrl.is_dragging_track_bar { 6.5 } else if ctrl.is_hovered { 4.8 } else { 3.4 };
         let glow = thumb + 3.5;
-        if let Ok(gb) = self.rt.CreateSolidColorBrush(
+        if let Ok(gb) = self.cached_create(
             &D2D1_COLOR_F { r: 0.0, g: 0.96, b: 1.0, a: 0.30 * alpha }, None,
         ) {
             self.rt.FillEllipse(
@@ -1355,7 +1460,7 @@ impl NotchRenderer {
                 &gb,
             );
         }
-        if let Ok(wb) = self.rt.CreateSolidColorBrush(&white, None) {
+        if let Ok(wb) = self.cached_create(&white, None) {
             self.rt.FillEllipse(
                 &D2D1_ELLIPSE { point: D2D_POINT_2F { x: dot_x, y: bar_y }, radiusX: thumb, radiusY: thumb },
                 &wb,
@@ -1392,7 +1497,7 @@ impl NotchRenderer {
             white,
         );
         // Tombol play bulat besar ala Spotify.
-        if let Ok(pb) = self.rt.CreateSolidColorBrush(
+        if let Ok(pb) = self.cached_create(
             &D2D1_COLOR_F { r: blue.r, g: blue.g, b: blue.b, a: 0.95 * alpha }, None,
         ) {
             self.rt.FillEllipse(
@@ -1417,7 +1522,7 @@ impl NotchRenderer {
         let speed_rect = D2D_RECT_F {
             left: mid_x + 60.0, top: ctrl_cy - 10.0, right: mid_x + 96.0, bottom: ctrl_cy + 10.0,
         };
-        if let Ok(sb) = self.rt.CreateSolidColorBrush(
+        if let Ok(sb) = self.cached_create(
             &D2D1_COLOR_F { r: 0.14, g: 0.20, b: 0.30, a: alpha }, None,
         ) {
             self.rt.FillRoundedRectangle(
@@ -1429,7 +1534,7 @@ impl NotchRenderer {
         // --- Side lyrics: 3 bait di tengah vertikal + karaoke bar ---
         if ctrl.show_side_lyrics {
             let lyr_left = player_right + 12.0;
-            if let Ok(div_b) = self.rt.CreateSolidColorBrush(
+            if let Ok(div_b) = self.cached_create(
                 &D2D1_COLOR_F { r: 0.18, g: 0.24, b: 0.36, a: 0.6 * alpha }, None,
             ) {
                 self.rt.DrawLine(
@@ -1461,7 +1566,7 @@ impl NotchRenderer {
             // Indikator aktif + bait saat ini
             let cur_top = mid_y - 18.0 - glide_y;
             let cur_bottom = mid_y + 16.0 - glide_y;
-            if let Ok(ind_b) = self.rt.CreateSolidColorBrush(
+            if let Ok(ind_b) = self.cached_create(
                 &D2D1_COLOR_F { r: 0.0, g: 0.96, b: 1.0, a: alpha * (0.6 + 0.4 * ease) }, None,
             ) {
                 self.rt.FillRoundedRectangle(
@@ -1483,7 +1588,7 @@ impl NotchRenderer {
                 let kb_left = lyr_left + 8.0;
                 let kb_right = area.right - 6.0;
                 let kb_y = cur_bottom + 3.0;
-                if let Ok(bb) = self.rt.CreateSolidColorBrush(
+                if let Ok(bb) = self.cached_create(
                     &D2D1_COLOR_F { r: 0.16, g: 0.20, b: 0.28, a: 0.8 * alpha }, None,
                 ) {
                     self.rt.FillRoundedRectangle(
@@ -1494,7 +1599,7 @@ impl NotchRenderer {
                     );
                 }
                 let fill_x = kb_left + (kb_right - kb_left) * ctrl.lyric_line_progress;
-                if let Ok(fb) = self.rt.CreateSolidColorBrush(&cyan, None) {
+                if let Ok(fb) = self.cached_create(&cyan, None) {
                     self.rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F { left: kb_left, top: kb_y, right: fill_x.max(kb_left + 1.0), bottom: kb_y + 2.0 },
@@ -1557,7 +1662,7 @@ impl NotchRenderer {
             let track_l = area.left + 96.0;
             let track_r = (area.right - 44.0).max(track_l + 20.0);
 
-            if let Ok(tb) = self.rt.CreateSolidColorBrush(
+            if let Ok(tb) = self.cached_create(
                 &D2D1_COLOR_F {
                     r: 0.22,
                     g: 0.25,
@@ -1582,7 +1687,7 @@ impl NotchRenderer {
             }
 
             let fill_x = track_l + (track_r - track_l) * (val.min(100) as f32 / 100.0);
-            if let Ok(fb) = self.rt.CreateSolidColorBrush(&accent, None) {
+            if let Ok(fb) = self.cached_create(&accent, None) {
                 self.rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -1598,7 +1703,7 @@ impl NotchRenderer {
                 );
             }
 
-            if let Ok(kb) = self.rt.CreateSolidColorBrush(&white, None) {
+            if let Ok(kb) = self.cached_create(&white, None) {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: D2D_POINT_2F { x: fill_x, y: cy },
@@ -1664,7 +1769,7 @@ impl NotchRenderer {
         let pb_l = area.left + 18.0;
         let pb_r = area.left + left_w - 18.0;
         let pb_y = mid_y + 36.0;
-        if let Ok(tb) = self.rt.CreateSolidColorBrush(
+        if let Ok(tb) = self.cached_create(
             &D2D1_COLOR_F { r: 0.22, g: 0.26, b: 0.33, a: alpha }, None,
         ) {
             self.rt.FillRoundedRectangle(
@@ -1674,7 +1779,7 @@ impl NotchRenderer {
                 }, &tb,
             );
         }
-        if let Ok(fb) = self.rt.CreateSolidColorBrush(&cyan, None) {
+        if let Ok(fb) = self.cached_create(&cyan, None) {
             self.rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F { left: pb_l, top: pb_y, right: (pb_l + (pb_r - pb_l) * prog.clamp(0.0, 1.0)).max(pb_l + 1.0), bottom: pb_y + 3.0 },
@@ -1686,7 +1791,7 @@ impl NotchRenderer {
 
         // Divider vertikal tipis antara kolom.
         let div_x = area.left + left_w + 6.0;
-        if let Ok(db) = self.rt.CreateSolidColorBrush(
+        if let Ok(db) = self.cached_create(
             &D2D1_COLOR_F { r: 0.18, g: 0.24, b: 0.36, a: 0.6 * alpha }, None,
         ) {
             self.rt.DrawLine(
@@ -1718,14 +1823,14 @@ impl NotchRenderer {
         let active_col = D2D1_COLOR_F { r: blue.r, g: blue.g, b: blue.b, a: 0.90 * alpha };
         let inactive_col = D2D1_COLOR_F { r: 0.14, g: 0.17, b: 0.24, a: 0.90 * alpha };
 
-        if let Ok(fb) = self.rt.CreateSolidColorBrush(
+        if let Ok(fb) = self.cached_create(
             if !ctrl.pomo_is_break { &active_col } else { &inactive_col }, None,
         ) {
             self.rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT { rect: focus_rect, radiusX: 9.0, radiusY: 9.0 }, &fb,
             );
         }
-        if let Ok(bb) = self.rt.CreateSolidColorBrush(
+        if let Ok(bb) = self.cached_create(
             if ctrl.pomo_is_break { &active_col } else { &inactive_col }, None,
         ) {
             self.rt.FillRoundedRectangle(
@@ -1756,12 +1861,12 @@ impl NotchRenderer {
         } else {
             D2D1_COLOR_F { r: blue.r, g: blue.g, b: blue.b, a: 0.95 * alpha }
         };
-        if let Ok(sb) = self.rt.CreateSolidColorBrush(&start_col, None) {
+        if let Ok(sb) = self.cached_create(&start_col, None) {
             self.rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT { rect: start_rect, radiusX: 10.0, radiusY: 10.0 }, &sb,
             );
         }
-        if let Ok(rb) = self.rt.CreateSolidColorBrush(&inactive_col, None) {
+        if let Ok(rb) = self.cached_create(&inactive_col, None) {
             self.rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT { rect: reset_rect, radiusX: 10.0, radiusY: 10.0 }, &rb,
             );
@@ -1794,7 +1899,7 @@ impl NotchRenderer {
             bottom: area.bottom - 4.0,
         };
 
-        if let Ok(border_b) = self.rt.CreateSolidColorBrush(
+        if let Ok(border_b) = self.cached_create(
             &D2D1_COLOR_F {
                 r: 0.32,
                 g: 0.36,
@@ -1860,7 +1965,7 @@ impl NotchRenderer {
                     right: fl + slot_w,
                     bottom: drop_rect.bottom - 10.0,
                 };
-                if let Ok(ib) = self.rt.CreateSolidColorBrush(
+                if let Ok(ib) = self.cached_create(
                     &D2D1_COLOR_F {
                         r: 0.12,
                         g: 0.16,
@@ -1936,7 +2041,7 @@ impl NotchRenderer {
             } else {
                 D2D1_COLOR_F { r: 0.12, g: 0.15, b: 0.21, a: 0.85 * alpha }
             };
-            if let Ok(bb) = self.rt.CreateSolidColorBrush(&bg, None) {
+            if let Ok(bb) = self.cached_create(&bg, None) {
                 self.rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT { rect, radiusX: 6.0, radiusY: 6.0 }, &bb,
                 );
@@ -1944,7 +2049,7 @@ impl NotchRenderer {
             self.draw_text_centered(label, &self.fmt_caption, rect, if active { white } else { muted });
         }
 
-        if let Ok(lb) = self.rt.CreateSolidColorBrush(
+        if let Ok(lb) = self.cached_create(
             &D2D1_COLOR_F { r: 0.18, g: 0.22, b: 0.30, a: 0.7 * alpha }, None,
         ) {
             self.rt.DrawLine(
@@ -1961,7 +2066,7 @@ impl NotchRenderer {
             let input_rect = D2D_RECT_F {
                 left: area.left, top: area.top + 27.0, right: area.right, bottom: area.top + 49.0,
             };
-            if let Ok(bb) = self.rt.CreateSolidColorBrush(
+            if let Ok(bb) = self.cached_create(
                 &D2D1_COLOR_F { r: 0.08, g: 0.10, b: 0.15, a: 0.9 * alpha }, None,
             ) {
                 self.rt.FillRoundedRectangle(
@@ -2016,7 +2121,7 @@ impl NotchRenderer {
             let row_rect = D2D_RECT_F {
                 left: area.left, top: ry, right: area.right, bottom: ry + pitch - 4.0,
             };
-            if let Ok(bb) = self.rt.CreateSolidColorBrush(
+            if let Ok(bb) = self.cached_create(
                 &D2D1_COLOR_F { r: 0.10, g: 0.13, b: 0.19, a: 0.85 * alpha }, None,
             ) {
                 self.rt.FillRoundedRectangle(
@@ -2028,7 +2133,7 @@ impl NotchRenderer {
                 left: row_rect.left + 7.0, top: ry + 4.0,
                 right: row_rect.left + 33.0, bottom: ry + 22.0,
             };
-            if let Ok(bb) = self.rt.CreateSolidColorBrush(
+            if let Ok(bb) = self.cached_create(
                 &D2D1_COLOR_F { r: accent.r, g: accent.g, b: accent.b, a: 0.30 * alpha }, None,
             ) {
                 self.rt.FillRoundedRectangle(
@@ -2197,15 +2302,7 @@ impl NotchRenderer {
     ) {
         let radius = ctrl.corner_radius.value.clamp(7.0, 34.0);
         let expanded = pill.bottom - pill.top > 60.0;
-        let geom_res = if expanded {
-            self.create_merged_notch_geometry(pill, radius, flare.max(44.0), 34.0)
-        } else {
-            self.create_top_bezel_notch_geometry(pill, radius, flare)
-        };
-        let Some(path_geom) = geom_res.ok() else {
-            return;
-        };
-        let Ok(geom) = path_geom.cast::<ID2D1Geometry>() else {
+        let Some(geom) = self.glass_geometry(pill, radius, flare, expanded) else {
             return;
         };
 
@@ -2219,7 +2316,7 @@ impl NotchRenderer {
             (0.55, glass::col(0.039, 0.051, 0.078, 0.95 * alpha)),
             (1.0, glass::col(0.051, 0.071, 0.114, 0.96 * alpha)),
         ];
-        if let Some(b) = self.grad(
+        if let Some(b) = self.grad_cached(
             glass::pt(pill.left, pill.top),
             glass::pt(pill.left, pill.bottom),
             &base,
@@ -2245,7 +2342,7 @@ impl NotchRenderer {
         self.rt.PushLayer(&params, None);
 
         let sheen_bottom = (pill.top + 26.0).min(pill.bottom);
-        if let Some(b) = self.grad(
+        if let Some(b) = self.grad_cached(
             glass::pt(0.0, pill.top),
             glass::pt(0.0, sheen_bottom),
             &[
@@ -2322,7 +2419,7 @@ impl NotchRenderer {
                 glass::col(1.0, 1.0, 1.0, if on { alpha } else { alpha * 0.50 }),
             );
             if on {
-                if let Ok(b) = self.rt.CreateSolidColorBrush(&glass::col(0.80, 0.92, 1.0, alpha), None) {
+                if let Ok(b) = self.cached_create(&glass::col(0.80, 0.92, 1.0, alpha), None) {
                     let w = (slot * 0.55).clamp(14.0, 24.0);
                     let cxt = x + slot * 0.5;
                     self.rt.FillRoundedRectangle(
@@ -2353,7 +2450,7 @@ impl NotchRenderer {
             let on = i == active;
             let cx = start + 13.0 * i as f32;
             if let Ok(b) =
-                self.rt.CreateSolidColorBrush(&glass::col(1.0, 1.0, 1.0, if on { 0.92 } else { 0.22 } * alpha), None)
+                self.cached_create(&glass::col(1.0, 1.0, 1.0, if on { 0.92 } else { 0.22 } * alpha), None)
             {
                 if on {
                     self.rt.FillRoundedRectangle(
@@ -2384,7 +2481,7 @@ impl NotchRenderer {
     }
 
     unsafe fn hairline(&self, x0: f32, x1: f32, y: f32, alpha: f32) {
-        if let Ok(b) = self.rt.CreateSolidColorBrush(&glass::col(1.0, 1.0, 1.0, 0.08 * alpha), None) {
+        if let Ok(b) = self.cached_create(&glass::col(1.0, 1.0, 1.0, 0.08 * alpha), None) {
             self.rt.FillRectangle(
                 &D2D_RECT_F {
                     left: x0,
@@ -2405,7 +2502,7 @@ impl NotchRenderer {
         stroke: Option<D2D1_COLOR_F>,
         stroke_w: f32,
     ) {
-        if let Ok(b) = self.rt.CreateSolidColorBrush(&fill, None) {
+        if let Ok(b) = self.cached_create(&fill, None) {
             self.rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect,
@@ -2416,7 +2513,7 @@ impl NotchRenderer {
             );
         }
         if let Some(sc) = stroke {
-            if let Ok(b) = self.rt.CreateSolidColorBrush(&sc, None) {
+            if let Ok(b) = self.cached_create(&sc, None) {
                 self.rt.DrawRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect,
@@ -2466,7 +2563,7 @@ impl NotchRenderer {
         );
 
         // Pemisah vertikal mengikuti tinggi konten, tidak menggantung.
-        if let Ok(b) = self.rt.CreateSolidColorBrush(&glass::col(1.0, 1.0, 1.0, 0.08 * alpha), None)
+        if let Ok(b) = self.cached_create(&glass::col(1.0, 1.0, 1.0, 0.08 * alpha), None)
         {
             self.rt.FillRectangle(
                 &D2D_RECT_F {
@@ -2651,7 +2748,7 @@ impl NotchRenderer {
                 None,
                 0.0,
             );
-            if let Ok(b) = self.rt.CreateSolidColorBrush(&glass::col(0.85, 0.95, 1.0, alpha), None) {
+            if let Ok(b) = self.cached_create(&glass::col(0.85, 0.95, 1.0, alpha), None) {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: glass::pt(fx.max(left + 8.0), py + 1.25),
@@ -2760,7 +2857,7 @@ impl NotchRenderer {
             None,
             0.0,
         );
-        if let Ok(b) = self.rt.CreateSolidColorBrush(&glass::col(1.0, 1.0, 1.0, alpha), None) {
+        if let Ok(b) = self.cached_create(&glass::col(1.0, 1.0, 1.0, alpha), None) {
             self.rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: glass::pt(fx, bar_y),
@@ -2850,7 +2947,7 @@ impl NotchRenderer {
                 );
             }
             // Knob di ujung fill: jelas terbaca sebagai slider.
-            if let Ok(b) = self.rt.CreateSolidColorBrush(&glass::col(1.0, 1.0, 1.0, alpha), None) {
+            if let Ok(b) = self.cached_create(&glass::col(1.0, 1.0, 1.0, alpha), None) {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: glass::pt(fill_r, y + 15.0),
@@ -3025,7 +3122,7 @@ impl NotchRenderer {
 
         if ctrl.shelf_files.is_empty() {
             // Dashed dropzone bersih.
-            if let Ok(style) = self.rt.CreateSolidColorBrush(&glass::col(1.0, 1.0, 1.0, 0.18 * alpha), None)
+            if let Ok(style) = self.cached_create(&glass::col(1.0, 1.0, 1.0, 0.18 * alpha), None)
             {
                 let _ = style;
             }

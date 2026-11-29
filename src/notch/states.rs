@@ -261,6 +261,31 @@ impl NotchController {
         // Volume/brightness dibaca dari sistem sejak awal — bukan angka hardcode 72/80.
         let initial_volume = Self::read_system_volume().unwrap_or(50);
         let initial_brightness = Self::read_system_brightness().unwrap_or(0);
+        if std::env::var_os("NAMIC_PROFILE").is_some() {
+            if let Some(dir) = dirs::data_local_dir() {
+                let dir = dir.join("NamicNotch");
+                let _ = std::fs::create_dir_all(&dir);
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("prof.log"))
+                {
+                    let _ = writeln!(
+                        f,
+                        "[levels] initial_volume={} native_brightness={} resolved_brightness={}",
+                        initial_volume,
+                        initial_brightness,
+                        if initial_brightness > 0 {
+                            initial_brightness
+                        } else {
+                            Self::read_system_brightness_wmi_once().unwrap_or(50)
+                        }
+                    );
+                }
+            }
+        }
+
         let system_levels_arc: Arc<Mutex<Option<(u8, u8)>>> =
             Arc::new(Mutex::new(Some((initial_volume, initial_brightness))));
         Self::spawn_system_levels_poller(system_levels_arc.clone());
@@ -286,7 +311,11 @@ impl NotchController {
             overlay_timer: 0.0,
 
             volume_level: initial_volume,
-            brightness_level: if initial_brightness > 0 { initial_brightness } else { 80 },
+            brightness_level: if initial_brightness > 0 {
+                initial_brightness
+            } else {
+                Self::read_system_brightness_wmi_once().unwrap_or(50)
+            },
             volume_poll_suppress: 0.0,
             system_levels_arc,
 
@@ -495,6 +524,24 @@ impl NotchController {
             let pct = ((cur.saturating_sub(min)) as f32 / (max - min) as f32 * 100.0).round();
             Some(pct.clamp(0.0, 100.0) as u8)
         })
+    }
+
+    /// Fallback satu kali saat start: sebagian panel notebook tidak mendukung
+    /// Dxva2, jadi ambil nilai asli lewat WMI sekali saja (bukan tiap poll).
+    fn read_system_brightness_wmi_once() -> Option<u8> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile", "-NonInteractive", "-Command",
+                "(Get-CimInstance -Namespace root/WMI -Class WmiMonitorBrightness).CurrentBrightness",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let v = txt.trim().lines().next()?.trim().parse::<u8>().ok()?;
+        (v <= 100).then_some(v)
     }
 
     /// Jalankan closure pada physical monitor primer lalu bersihkan handle-nya.
@@ -783,16 +830,16 @@ impl NotchController {
             || !self.corner_radius.is_settled()
             || !self.content_alpha.is_settled()
         {
-            return 33;
+            return 15;
         }
         match self.state {
-            // Maskot bernapas/berkedip: 20 fps sudah mulus, jauh lebih murah.
-            NotchState::Pet => 50,
+            // Maskot tertutup: 12 fps cukup untuk napas/kedip, CPU nyaris nol.
+            NotchState::Pet => 80,
             // Jam tertutup hanya berubah tiap menit.
             NotchState::Idle => 200,
             _ => {
                 if self.is_hovered || self.media_playing || self.has_real_lyrics {
-                    33
+                    15
                 } else {
                     200
                 }
@@ -1245,7 +1292,7 @@ impl NotchController {
     pub fn apply_system_brightness(level: u8) {
         let lvl = level.min(100);
         std::thread::spawn(move || {
-            Self::with_primary_monitor(|h| unsafe {
+            let applied = Self::with_primary_monitor(|h| unsafe {
                 let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
                 if GetMonitorBrightness(h, &mut min, &mut cur, &mut max) == 0 || max <= min {
                     return None;
@@ -1255,7 +1302,20 @@ impl NotchController {
                     return None;
                 }
                 Some(())
-            });
+            })
+            .is_some();
+            if !applied {
+                // Panel tanpa kontrol Dxva2: sekali spawn per aksi user, bukan poll.
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                let script = format!(
+                    "(Get-CimInstance -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1,{lvl})"
+                );
+                let _ = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            }
         });
     }
 

@@ -33,7 +33,7 @@ pub const NOTCH_WINDOW_WIDTH: i32 = 540;
 pub const NOTCH_WINDOW_HEIGHT: i32 = 220;
 const TIMER_ID_ANIMATION: usize = 1;
 /// Repaint cadence while something genuinely moves.
-const TICK_ACTIVE_MS: u32 = 33;
+const TICK_ACTIVE_MS: u32 = 15;
 /// Cadence once the notch has settled (clock only).
 const TICK_IDLE_MS: u32 = 200;
 /// Re-asserting topmost per frame cost more CPU than the drawing itself.
@@ -93,6 +93,11 @@ pub struct NotchApp {
     pub tick_ms: u32,
     /// Last time the topmost z-order was re-asserted.
     pub last_topmost: Instant,
+    /// Temporary frame profiler (NAMIC_PROFILE=1).
+    pub prof_enabled: bool,
+    pub prof_frames: u32,
+    pub prof_ms: f64,
+    pub prof_window_start: Instant,
 }
 
 impl NotchApp {
@@ -171,6 +176,10 @@ impl NotchApp {
             self_rx,
             tick_ms: TICK_ACTIVE_MS,
             last_topmost: Instant::now(),
+            prof_enabled: std::env::var_os("NAMIC_PROFILE").is_some(),
+            prof_frames: 0,
+            prof_ms: 0.0,
+            prof_window_start: Instant::now(),
         })
     }
 
@@ -497,6 +506,52 @@ impl NotchApp {
             }
         }
 
+        if self.prof_enabled
+            && self.prof_window_start.elapsed().as_millis() >= 2000
+        {
+            let secs = self.prof_window_start.elapsed().as_secs_f64();
+            let fps = self.prof_frames as f64 / secs;
+            let avg = if self.prof_frames > 0 {
+                self.prof_ms / self.prof_frames as f64
+            } else {
+                0.0
+            };
+            let (dms, ems) = crate::notch::renderer::PROF_DRAW_MS.with(|c| {
+                let mut b = c.borrow_mut();
+                let v = (b.0, b.1);
+                *b = (0.0, 0.0);
+                v
+            });
+            let line = format!(
+                "[prof] state={:?} hover={} visible_h={:.0} fps={:.1} avg_frame_ms={:.2}\n",
+                self.controller.state,
+                self.controller.is_hovered,
+                self.controller.height.value,
+                fps,
+                avg
+            );
+            let line = format!(
+                "[prof] draw_ms_per_frame={:.2} enddraw_ms_per_frame={:.2}\n",
+                if self.prof_frames > 0 { dms / self.prof_frames as f64 } else { 0.0 },
+                if self.prof_frames > 0 { ems / self.prof_frames as f64 } else { 0.0 }
+            );
+            if let Some(dir) = dirs::data_local_dir() {
+                let dir = dir.join("NamicNotch");
+                let _ = std::fs::create_dir_all(&dir);
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("prof.log"))
+                {
+                    let _ = f.write_all(line.as_bytes());
+                }
+            }
+            self.prof_frames = 0;
+            self.prof_ms = 0.0;
+            self.prof_window_start = Instant::now();
+        }
+
         self.set_timer_cadence(cadence);
         if animating {
             unsafe {
@@ -702,6 +757,9 @@ pub fn run_ui(
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = UpdateWindow(hwnd);
         let nid = create_tray_icon(hwnd)?;
+        // Without 1 ms timer resolution SetTimer(15) is coalesced to the
+        // 15.6 ms system tick and frames stutter. Released on exit.
+        let _ = windows::Win32::Media::timeBeginPeriod(1);
         let _ = SetTimer(hwnd, TIMER_ID_ANIMATION, TICK_ACTIVE_MS, None);
         let _ = InvalidateRect(hwnd, None, false);
 
@@ -755,7 +813,12 @@ extern "system" fn notch_wnd_proc(
                 unsafe {
                     let mut ps = PAINTSTRUCT::default();
                     let _ = BeginPaint(hwnd, &mut ps);
+                    let t0 = Instant::now();
                     app.renderer.render_frame(&mut app.controller, pill_rect);
+                    if app.prof_enabled {
+                        app.prof_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                        app.prof_frames += 1;
+                    }
                     let _ = EndPaint(hwnd, &ps);
                 }
                 return LRESULT(0);
@@ -856,6 +919,7 @@ extern "system" fn notch_wnd_proc(
             }
             WM_DESTROY => {
                 unsafe {
+                    let _ = windows::Win32::Media::timeEndPeriod(1);
                     let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(hwnd, HOTKEY_ID_OCR);
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(hwnd, HOTKEY_ID_CLIPS);
